@@ -75,6 +75,59 @@ test('公开入口处理名额、岗位、关闭、冻结复盘的完整交错',
   assert.match(text,/"青石观景道","4","0","4","0"/);
 });
 
+test('归还时间核定保留原登记、重算新版报告，版本目录与冻结版互不串内容',async t => {
+  const { send,get }=await setup(t);
+  await expect(await send('/api/operate',post(base)),201);
+  await expect(await send('/api/operate',post(
+    { action:'admit',id:'T0001',station:'entry',people:4,minute:510,sequence:1,note:'实际入场' },
+    'http-correct-two')),201);
+  // 675 才登记归还，超过 ridge early 的约定 660。
+  await expect(await send('/api/operate',post(
+    { action:'return',id:'T0001',station:'return',people:4,minute:675,sequence:2,note:'登记晚了',reason:'normal' },
+    'http-correct-three')),201);
+  const before=await get('reconcile?route=ridge');
+  assert.equal(before.routes[0].returnedLate[0].delay,15);
+  const frozen=await get('reconcile?route=ridge&version=3');
+  // 运营核定实际 655 归还（约定时间内），办理分钟 700。
+  const correction=await expect(await send('/api/operate',post(
+    { action:'correct',id:'T0001',station:'control',actual:655,minute:700,sequence:3,note:'事后核实按时回来' },
+    'http-correct-four')),201);
+  assert.equal(correction.sequence,4);
+  // 同一凭证重放仍是同一回执，不会再产生一版。
+  assert.deepEqual(await expect(await send('/api/operate',post(
+    { action:'correct',id:'T0001',station:'control',actual:655,minute:700,sequence:3,note:'事后核实按时回来' },
+    'http-correct-four')),200),correction);
+  // 非法核定被拒：实际归还不晚于入场（办理分钟与版次合规，才会走到时点校验）。
+  await expect(await send('/api/operate',post(
+    { action:'correct',id:'T0001',station:'control',actual:510,minute:700,sequence:4,note:'早于入场' },
+    'http-correct-five')),409,'timing');
+  const live=await get('report');
+  assert.equal(live.totals.returned,4);
+  assert.equal(live.totals.late,0);
+  const after=await get('reconcile?route=ridge');
+  assert.equal(after.routes[0].returnedLate.length,0);
+  assert.deepEqual(after.routes[0].entries.map(row => [row.minute,row.revised]),[[510,false],[655,true]]);
+  // 冻结版第 3 版仍保留登记口径的逾期 15 分钟。
+  assert.equal(frozen.routes[0].returnedLate[0].delay,15);
+  assert.deepEqual((await get('reconcile?route=ridge&version=3')).routes[0].returnedLate.map(row => row.delay),[15]);
+  const revisions=await get('revisions');
+  assert.equal(revisions.rows.length,5);
+  assert.equal(revisions.rows.at(-1).corrected,true);
+  assert.equal(revisions.rows.filter(row => row.corrected).length,1);
+  // 版本目录不含核定理由正文。
+  assert.equal(JSON.stringify(revisions).includes('事后核实'),false);
+  const detail=await get('record?id=T0001');
+  assert.equal(detail.registeredReturn,675);
+  assert.equal(detail.actualReturn,655);
+  assert.equal(detail.revised,true);
+  assert.equal(detail.corrections[0].reason,'事后核实按时回来');
+  // 原据分页包含核定事件且带核定分钟。
+  const journal=await get('evidence?size=12');
+  const mark=journal.rows.find(row => row.action === 'correct');
+  assert.equal(mark.actual,655);
+  assert.equal(mark.note,'事后核实按时回来');
+});
+
 test('HTTP 输入解析、拒绝与资源缓存合同',async t => {
   const { send,get,root }=await setup(t);
   await expect(await send('/api/operate',{ method:'POST',body:'普通字串' }),415,'format');

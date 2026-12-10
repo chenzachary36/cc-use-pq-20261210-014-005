@@ -1,5 +1,6 @@
 import { box,button,clock,el,form,label,link,metric,panel,pick,status,table,timeInput } from './elements.js';
 import { params,read,refresher,transaction } from './channel.js';
+import { Selection } from './selection.js';
 
 function summary(data) {
   const total=data.totals;
@@ -36,45 +37,90 @@ function reveal(name,load) {
   });
   return panel(open,target);
 }
-function frozen(report,signal) {
-  const scope=report.sequence;
-  return [
+// 查阅区的所有内容都钉在 selection 当前版次上；版次切换整体重取，杜绝新旧版混页。
+function scoped(selection,context,signal) {
+  const region=el('div');
+  const panels=[
     reveal('核对尚未归还团队',async target => {
       const { showPending }=await import('./pending.js');
-      await showPending(target,scope,report.routes,signal);
+      await showPending(target,selection,context.routes,signal);
     }),
     reveal('查看入离场变化',async target => {
       const { showTrend }=await import('./trend.js');
-      await showTrend(target,scope,report.routes,signal);
+      await showTrend(target,selection,context.routes,signal);
     }),
     reveal('检查名额和现场计数',async target => {
       const { showReconciliation }=await import('./reconcile.js');
-      await showReconciliation(target,scope,report.routes,signal);
+      await showReconciliation(target,selection,context.routes,signal);
     }),
     reveal('翻阅当班原据',async target => {
       const { browse }=await import('./journal.js');
-      await browse(target,scope,signal);
+      await browse(target,selection,signal);
     }),
-    panel(el('h2',{},'核对范围'),el('p',{},'第 '+scope+' 版 · '+clock(report.minute)),link('下载本版 CSV','/api/report.csv?'+params({ version:scope })),
-      form([label('预约号',box('id','',{ required:true }))],'查证原号',fields =>
-        location.assign('/record?'+params({ id:fields.id.trim(),version:scope })))),
   ];
+  const scopeLine=el('p',{},'选定版次加载中…');
+  const csv=link('下载本版 CSV','#');
+  const idBox=box('id','',{ required:true });
+  const findForm=form([label('预约号',idBox)],'查证原号',() =>
+    location.assign('/record?'+params({ id:idBox.value.trim(),version:selection.version })));
+  const content=el('div',...panels,
+    panel(el('h2',{},'核对范围'),scopeLine,csv,findForm));
+  let turn=0;
+  async function load() {
+    const request=++turn;
+    const chosen=selection.current();
+    try {
+      const data=await read('report?'+params({ version:chosen.version }),{ signal });
+      if (signal.aborted || request !== turn || !selection.fresh(chosen)) return;
+      region.dataset.scopeSequence=data.sequence;
+      scopeLine.replaceChildren('第 '+data.sequence+' 版 · '+clock(data.minute)
+        +(data.sequence < context.head ? '（历史冻结版）':'（当前发布版）'));
+      csv.href='/api/report.csv?'+params({ version:data.sequence });
+      region.replaceChildren(el('p',{},'选定第 '+data.sequence+' 版的核对摘要'),summary(data));
+    } catch(error) {
+      if (!signal.aborted && request === turn && selection.fresh(chosen)) {
+        region.replaceChildren(status(error.message,true));
+      }
+    }
+  }
+  selection.subscribe(load);
+  return { region,content,load };
 }
 export async function control(root,signal) {
   const feedback=el('div',{ 'aria-live':'polite' });
-  const region=el('div');
-  const content=el('div');
-  let request=0;
+  const liveRegion=el('div');
+  const versionSlot=el('div');
   const sender=transaction({ signal,feedback,onReceipt:reload });
+  const selection=new Selection(0,420);
+  const context={ routes:[],head:0 };
+  const viewer=scoped(selection,context,signal);
+  let picker=null;
+  let request=0;
   async function reload() {
     const turn=++request;
     const data=await read('report',{ signal });
     if (signal.aborted || turn !== request) return;
-    region.dataset.sequence=data.sequence;
-    region.replaceChildren(el('p',{},'当前 '+clock(data.minute)+' · 第 '+data.sequence+' 版'),summary(data),management(data,sender.run));
-    content.replaceChildren(...frozen(data,signal));
+    context.routes=data.routes;
+    context.head=data.sequence;
+    liveRegion.dataset.sequence=data.sequence;
+    const { amendPanel }=await import('./amend.js');
+    if (signal.aborted || turn !== request) return;
+    liveRegion.replaceChildren(
+      el('p',{},'当前 '+clock(data.minute)+' · 第 '+data.sequence+' 版'),
+      summary(data),management(data,sender.run),amendPanel(data,sender.run));
+    selection.advance(data.sequence,data.minute);
+    if (!picker) {
+      const { versionPicker }=await import('./versions.js');
+      if (signal.aborted) return;
+      picker=await versionPicker(versionSlot,selection,signal);
+    } else {
+      await picker.refresh();
+    }
   }
-  root.replaceChildren(el('h1',{},'运营核对'),feedback,region,
-    refresher('刷新当班记录',signal,reload,feedback),content);
+  root.replaceChildren(el('h1',{},'运营核对'),feedback,liveRegion,versionSlot,
+    viewer.region,viewer.content,
+    refresher('刷新当班记录',signal,reload,feedback));
   await reload();
+  // 首版与初始选择相同，advance 不会触发订阅，这里显式完成查阅区首取。
+  await viewer.load();
 }

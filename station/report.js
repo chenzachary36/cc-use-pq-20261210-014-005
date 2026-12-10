@@ -1,5 +1,30 @@
 import { routes,slotOf } from '../trail/catalog.js';
 import { currentHold,isClosed } from '../trail/availability.js';
+import { effectiveReturn } from './operations.js';
+
+// 入离场时间依据团体当前版本的生效时点：入场用实际入场，离场用核定后的实际归还，
+// 没有核定时才是归还台原登记。事件日志保留原始登记，供旧版与原据复现。
+export function groupMovements(state,route) {
+  const rows=[];
+  for (const group of Object.values(state.groups)) {
+    if (route && group.route !== route) continue;
+    if (group.admitted !== null) rows.push({ id:group.id,route:group.route,people:group.people,
+      action:'admit',minute:group.admitted,sequence:admitSequence(state,group.id) });
+    if (group.phase === 'returned') rows.push({ id:group.id,route:group.route,people:group.people,
+      action:'return',minute:effectiveReturn(group),revised:(group.corrections?.length ?? 0) > 0,
+      sequence:returnSequence(state,group.id) });
+  }
+  // 同一分钟先入后离，峰值按团体仍在场计算；次序仍保留事件版次作为原据定位。
+  rows.sort((a,b) => a.minute-b.minute
+    || Number(a.action === 'return')-Number(b.action === 'return') || a.sequence-b.sequence);
+  return rows;
+}
+function admitSequence(state,id) {
+  return state.events.find(event => event.id === id && event.action === 'admit')?.sequence ?? 0;
+}
+function returnSequence(state,id) {
+  return state.events.find(event => event.id === id && event.action === 'return')?.sequence ?? 0;
+}
 
 function counts(state,rows) {
   const sum=items => items.reduce((total,item) => total+item.people,0);
@@ -34,7 +59,7 @@ export function pending(state,route) {
   return { sequence:state.sequence,minute:state.minute,rows };
 }
 export function series(state,route) {
-  const records=state.events.filter(event => !route || event.route === route);
+  const records=groupMovements(state,route);
   const bins=[];
   let inside=0;
   for (let start=420;start<=state.minute;start+=15) {

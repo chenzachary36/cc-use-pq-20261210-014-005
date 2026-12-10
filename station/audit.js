@@ -1,5 +1,7 @@
 import { routes,slotOf } from '../trail/catalog.js';
 import { currentHold } from '../trail/availability.js';
+import { effectiveReturn } from './operations.js';
+import { groupMovements } from './report.js';
 
 // A frozen inspection checks capacity and abandoned reservations separately.
 function intervals(state,id) {
@@ -22,7 +24,7 @@ function intervals(state,id) {
 }
 function reconcile(state,id) {
   const groups=Object.values(state.groups).filter(row => row.route === id);
-  const movements=state.events.filter(row => row.route === id && ['admit','return'].includes(row.action));
+  const movements=groupMovements(state,id);
   let running=0;
   let peak=0;
   const entries=[];
@@ -30,11 +32,14 @@ function reconcile(state,id) {
     running+=event.action === 'admit' ? event.people:-event.people;
     peak=Math.max(peak,running);
     entries.push({ sequence:event.sequence,id:event.id,minute:event.minute,people:event.people,
-      action:event.action,running });
+      action:event.action,running,revised:event.revised ?? false });
   }
   const stillInside=groups.filter(row => row.phase === 'inside').reduce((sum,row) => sum+row.people,0);
-  const late=groups.filter(row => row.phase === 'returned' && row.returned > slotOf(id,row.slot).end)
-    .map(row => ({ id:row.id,people:row.people,delay:row.returned-slotOf(id,row.slot).end }));
+  // 超时以核定后的实际归还时点判断；原登记分钟随附，便于区分原登记与新核定。
+  const late=groups.filter(row => row.phase === 'returned'
+      && effectiveReturn(row) > slotOf(id,row.slot).end)
+    .map(row => ({ id:row.id,people:row.people,delay:effectiveReturn(row)-slotOf(id,row.slot).end,
+      registered:row.returned,returned:effectiveReturn(row),revised:(row.corrections?.length ?? 0) > 0 }));
   return { id,title:routes[id].title,stillInside,running,peak,consistent:stillInside === running,
     returnedLate:late,slots:intervals(state,id),entries };
 }

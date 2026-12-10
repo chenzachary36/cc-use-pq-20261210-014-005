@@ -6,6 +6,12 @@ import { integer,lookup,token,verify,words } from '../trail/guards.js';
 export const digest=value => createHash('sha256').update(value).digest('hex');
 export const empty=() => ({ groups:{},closures:{},sequence:0,minute:420,next:1,events:[] });
 
+// 核定后的实际归还时间；没有核定则沿用归还台原登记。原登记始终保留在 group.returned。
+export const effectiveReturn=group => {
+  const revisions=group.corrections ?? [];
+  return revisions.length ? revisions.at(-1).returned:group.returned;
+};
+
 export function owned(state,id,proof) {
   const group=lookup(state.groups,id,'预约');
   verify(typeof proof === 'string' && digest(proof) === group.proof,'proof','预约凭证不匹配',403);
@@ -19,7 +25,7 @@ function reserve(state,raw) {
     id,proof:digest(token(raw.proof)),route:raw.route,slot:raw.slot,people:raw.people,
     youngest:raw.youngest,contact:words(raw.contact,'团队简称',40),
     phase:'held',reserved:raw.minute,admitted:null,returned:null,cancelled:null,
-    admissionNote:null,returnNote:null,returnReason:null,
+    admissionNote:null,returnNote:null,returnReason:null,corrections:[],
   };
   state.groups[id]=group;
   return group;
@@ -54,6 +60,19 @@ function returnGroup(state,raw) {
   group.returnNote=words(raw.note,'归还现场说明');
   return group;
 }
+// 运营台事后核定实际归还时点：保留归还台原登记事实，仅追加一条带理由的核定，不重复办理归还。
+function correct(state,raw) {
+  const group=lookup(state.groups,raw.id,'预约');
+  verify(group.phase === 'returned','phase','仅已归还的团队可核定实际归还时间',409);
+  verify(raw.station === 'control','station','请由运营核对岗位核定',403);
+  verify(group.admitted !== null,'phase','该团队没有入场记录',409);
+  const actual=integer(raw.actual,0,1440,'核定实际归还分钟');
+  verify(actual > group.admitted,'timing','实际归还时间必须晚于实际入场时间',409);
+  const reason=words(raw.note,'核定理由',160);
+  verify(actual !== effectiveReturn(group),'timing','核定时点与当前实际归还时间相同',409);
+  group.corrections.push({ returned:actual,registered:state.minute,reason,sequence:null });
+  return group;
+}
 function alert(state,raw) {
   lookup(routes,raw.route,'步道');
   verify(raw.station === 'control','station','仅运营岗可调整开放状态',403);
@@ -67,7 +86,7 @@ function tick(state,raw) {
   verify(raw.station === 'control','station','仅运营岗可推进演练时钟',403);
   return { route:null,id:null,phase:'clock',people:0 };
 }
-const handlers={ reserve,cancel,admit,return:returnGroup,alert,tick };
+const handlers={ reserve,cancel,admit,return:returnGroup,correct,alert,tick };
 
 export function transition(before,raw) {
   verify(raw.sequence === before.sequence,'stale','现场状态已更新，请刷新',409,{ sequence:before.sequence });
@@ -77,11 +96,15 @@ export function transition(before,raw) {
   const item=handler(state,raw);
   state.minute=raw.minute;
   const sequence=++state.sequence;
+  if (raw.action === 'correct') item.corrections.at(-1).sequence=sequence;
+  const note=raw.action === 'alert' ? state.closures[item.route].reason
+    : raw.action === 'admit' ? item.admissionNote
+    : raw.action === 'return' ? item.returnNote
+    : raw.action === 'correct' ? item.corrections.at(-1).reason : null;
   state.events.push({
     sequence,action:raw.action,id:item.id,route:item.route,slot:item.slot ?? null,
-    phase:item.phase,people:item.people,minute:raw.minute,station:raw.station ?? 'visitor',
-    note:raw.action === 'alert' ? state.closures[item.route].reason
-      : raw.action === 'admit' ? item.admissionNote : raw.action === 'return' ? item.returnNote : null,
+    phase:item.phase,people:item.people,minute:raw.minute,station:raw.station ?? 'visitor',note,
+    ...(raw.action === 'correct' ? { actual:raw.actual }:{}),
   });
   return { state,receipt:{ sequence,id:item.id,phase:item.phase,minute:raw.minute } };
 }

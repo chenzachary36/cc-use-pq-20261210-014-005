@@ -1,6 +1,12 @@
 let uid=0;
 export function el(tag,attrs={},...children) {
   const item=document.createElement(tag);
+  // 允许 el(tag, ...nodes) 直接传节点：首个参数若是 DOM 节点则归入子节点，
+  // 避免展开节点数组时第一个元素被误当作属性对象吞掉。
+  if (attrs instanceof Node) {
+    children=[attrs,...children];
+    attrs={};
+  }
   for (const [name,value] of Object.entries(attrs)) {
     if (value !== undefined && value !== null && value !== false) item.setAttribute(name,value === true ? '' : value);
   }

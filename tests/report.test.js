@@ -88,7 +88,7 @@ test('分时核对区分预约时段与事件出现时间，保留超时归还�
   assert.equal(report.running,6);
   assert.equal(report.peak,6);
   assert.deepEqual(report.entries.map(row => [row.id,row.running]),[[a,4],[a,0],[c,6]]);
-  assert.deepEqual(report.returnedLate,[{ id:a,people:4,delay:40 }]);
+  assert.deepEqual(report.returnedLate,[{ id:a,people:4,delay:40,registered:700,returned:700,revised:false }]);
   assert.deepEqual(report.slots[0],{
     id:'early',start:510,last:570,end:660,reserved:6,valid:0,entered:4,exited:4,outstanding:0,expired:2,cancelled:0,
   });
